@@ -134,6 +134,19 @@ The options CMake understands:
 | `-DSYZYGY_SUPPORT=TRUE` | Syzygy endgame tablebase support |
 | `-DPURE_HCE=1` | Build the hand-crafted evaluator instead of NNUE. Needs no network |
 
+#### Android ARM64 (NEON / DotProd)
+
+This source tree also contains a manual GitHub Actions workflow for Android ARM64 builds:
+
+- Workflow: `.github/workflows/android.yml` (`workflow_dispatch` only; accepts a network URL for the 3.9.0 NNUE).
+- ABI: `arm64-v8a`; minimum API: 24; Android NDK: r27c (`27.2.12479018`).
+- Baseline artifact: ARMv8-A NEON (`-march=armv8-a+simd`).
+- Optimized artifact: ARMv8.2-A DotProd (`-march=armv8.2-a+dotprod`).
+- NNUE: the network is downloaded from the URL supplied to the workflow and embedded in the executable.
+- Android uses the NEON NNUE path and API-24-compatible `posix_memalign`; upstream AVX2/AVX-512 code and desktop build settings are unchanged.
+
+The DotProd artifact uses the signed-byte NNUE affine kernel only after activations are clipped to `[0,127]`, preserving the network's signed-weight arithmetic. The workflow checks AArch64 ELF identity, 16 KiB `PT_LOAD` alignment, shared C++ runtime dependencies, and the expected NEON / SDOT instructions. Android binaries must still be smoke-tested on a device before making runtime or strength claims.
+
 #### Checking your build
 
 Any build you make yourself should be checked against the reference node count:

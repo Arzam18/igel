@@ -1,0 +1,31 @@
+# Igel 3.9.0 Android ARM64 adaptation — change log
+
+Base: supplied new upstream Igel 3.9.0 source tree.
+
+Changes are limited to the Android build path and NEON NNUE implementation. The full upstream 3.9.0 source remains the base.
+
+Files changed or added:
+- `.github/workflows/android.yml` — manual NDK r27c/API 24 ARM64 NEON and DotProd matrix build; downloads the caller-selected 3.9.0-compatible network, verifies source/toolchain/compile flags, ELF alignment, and generated instructions; preserves failure diagnostics.
+- `CMakeLists.txt` — isolated Android flags and USE_NEON / optional USE_DOTPROD definitions while retaining upstream network handling and desktop branches.
+- `README.md` — added Android build documentation.
+- `src/main.cpp` — accepts USE_NEON as a supported optimized backend.
+- `src/nnue.cpp` — API 24 allocator compatibility and NEON paths for accumulator deltas, transformer output, affine layers, clipped activation and square activation; AVX code is guarded for non-ARM targets.
+- `src/nnue.h` — selects `<arm_neon.h>` only for USE_NEON.
+- `src/uci.cpp` — keeps VERSION `3.9.0` and reports NEON / DotProd architecture identity.
+- `ANDROID-ARM64-PORT-3.9.0.md` — port design and verification boundaries.
+- `ANDROID-ARM64-PORT-3.9.0-CHANGELOG.txt` — this file.
+
+Preserved upstream behavior:
+- Igel 3.9.0 NNUE model layout and network declaration (`820573bc.universal`).
+- Upstream sparse AVX2 transformation and propagation.
+- Upstream AVX2 / AVX-512 / VNNI code paths.
+- Upstream search, history, move ordering, NUMA, and tablebase source.
+- Upstream `networks.txt` and `src/makefile` network-selection logic.
+
+Not claimed yet: complete Android NDK compile/link, execution with the real network on an Android device, NPS, thermal behavior, or playing strength.
+
+Local checks completed for this adaptation:
+- Upstream 3.9.0 desktop AVX2/PURE_HCE CMake build and UCI handshake passed.
+- Android CMake branch configured in both baseline and DotProd modes; USE_NEON / USE_DOTPROD definitions were verified and no x86 BMI2 flag leaked when _BTYPE=1 was configured.
+- AArch64 NEON intrinsics cross-compiled to NEON arithmetic; the DotProd probe emitted SDOT.
+- Full Android NDK r27c compile/link and device runtime remain to be confirmed by the Actions build and a device test.
