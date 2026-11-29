@@ -23,7 +23,11 @@
 #include <string>
 #include <memory>
 #include <cstdint>
+#if defined(USE_NEON)
+#include <arm_neon.h>
+#else
 #include <immintrin.h>
+#endif
 
 #include "types.h"
 #include "threats.h"
