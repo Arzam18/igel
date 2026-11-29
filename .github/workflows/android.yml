@@ -1,0 +1,482 @@
+name: Build Igel 3.9.0 Android ARM64 NEON and DotProd
+
+on:
+  workflow_dispatch:
+    inputs:
+      network_url:
+        description: "Igel 3.9.0 NNUE network download URL"
+        required: true
+        type: string
+        default: "https://github.com/vshcherbyna/igel/releases/download/0.8/820573bc.universal"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: igel-3.9.0-android-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Igel 3.9.0 ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: NEON
+            build_dir: build-NEON
+            march: armv8-a+simd
+            dotprod: "OFF"
+            artifact: igel-3.9.0-android-arm64-neon
+
+          - name: NEON-DotProd
+            build_dir: build-NEON-DotProd
+            march: armv8.2-a+dotprod
+            dotprod: "ON"
+            artifact: igel-3.9.0-android-arm64-dotprod
+
+    env:
+      ANDROID_API: "24"
+      NDK_VERSION: r27c
+      NDK_REVISION: "27.2.12479018"
+      NDK_SHA1: "090e8083a715fdb1a3e402d0763c388abb03fb4e"
+      IGEL_VERSION: "3.9.0"
+
+    steps:
+      - name: Checkout Igel 3.9.0 source
+        uses: actions/checkout@v4
+
+      - name: Verify runner tools and source identity
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cmake --version
+          ninja --version
+          curl --version | sed -n '1p'
+          file --version | sed -n '1p'
+          readelf --version | sed -n '1p'
+          python3 --version
+          unzip -v | sed -n '1p'
+
+          test -s CMakeLists.txt
+          test -s networks.txt
+          test -s src/main.cpp
+          test -s src/nnue.cpp
+          test -s src/nnue.h
+          test -s src/uci.cpp
+          test -s src/incbin/incbin.h
+
+          grep -Fq 'const std::string VERSION = "3.9.0";' src/uci.cpp
+          grep -Fq '"ARM64 NEON"' src/uci.cpp
+          grep -Fq 'USE_NEON' CMakeLists.txt
+          grep -Fq 'USE_DOTPROD' CMakeLists.txt
+          grep -Fq 'vdotq_s32' src/nnue.cpp
+          grep -Fq 'posix_memalign' src/nnue.cpp
+
+          echo "Igel ${IGEL_VERSION} upstream source identity confirmed."
+
+      - name: Download and install Android NDK r27c
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NDK_ARCHIVE="$RUNNER_TEMP/android-ndk-r27c-linux.zip"
+          NDK_URL="https://dl.google.com/android/repository/android-ndk-r27c-linux.zip"
+
+          curl -fL --retry 5 --retry-delay 3 --retry-all-errors \
+            --connect-timeout 30 --max-time 900 \
+            "$NDK_URL" -o "$NDK_ARCHIVE"
+
+          echo "${NDK_SHA1}  ${NDK_ARCHIVE}" | sha1sum --check -
+
+          mkdir -p "$RUNNER_TEMP/android-ndk"
+          unzip -q "$NDK_ARCHIVE" -d "$RUNNER_TEMP/android-ndk"
+
+          NDK_PATH="$RUNNER_TEMP/android-ndk/android-ndk-r27c"
+          NDK_BIN="$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          test -x "$NDK_BIN/aarch64-linux-android24-clang"
+          test -x "$NDK_BIN/aarch64-linux-android24-clang++"
+          test -x "$NDK_BIN/llvm-readelf"
+          test -x "$NDK_BIN/llvm-objdump"
+
+          ACTUAL_REVISION="$(sed -n 's/^Pkg.Revision = //p' "$NDK_PATH/source.properties" | tr -d '\r')"
+          if [[ "$ACTUAL_REVISION" != "$NDK_REVISION" ]]; then
+            echo "ERROR: Expected NDK $NDK_REVISION, got $ACTUAL_REVISION"
+            cat "$NDK_PATH/source.properties"
+            exit 1
+          fi
+
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_BIN=$NDK_BIN" >> "$GITHUB_ENV"
+          echo "$NDK_BIN" >> "$GITHUB_PATH"
+          echo "NDK r27c installed and checksum verified."
+
+      - name: Verify Android compiler target and SIMD features
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          case "${{ matrix.dotprod }}" in
+            ON)
+              EXPECTED_MARCH="armv8.2-a+dotprod"
+              ;;
+            OFF)
+              EXPECTED_MARCH="armv8-a+simd"
+              ;;
+            *)
+              echo "ERROR: Unknown DotProd matrix setting."
+              exit 1
+              ;;
+          esac
+
+          ANDROID_CXX="$ANDROID_NDK_BIN/aarch64-linux-android24-clang++"
+
+          MACROS="$(printf '\n' | "$ANDROID_CXX" \
+            -march="$EXPECTED_MARCH" \
+            -mtune=cortex-a76 \
+            -dM -E -x c++ -)"
+
+          grep -q '^#define __aarch64__' <<< "$MACROS"
+          grep -q '^#define __ARM_NEON' <<< "$MACROS"
+
+          if [[ "${{ matrix.dotprod }}" == "ON" ]]; then
+            grep -q '^#define __ARM_FEATURE_DOTPROD' <<< "$MACROS"
+          elif grep -q '^#define __ARM_FEATURE_DOTPROD' <<< "$MACROS"; then
+            echo "ERROR: Baseline NEON target unexpectedly enables DotProd."
+            exit 1
+          fi
+
+          printf '%s\n' \
+            '#if !defined(__ANDROID_API__)' \
+            '#error __ANDROID_API__ is not defined' \
+            '#endif' \
+            '#if __ANDROID_API__ != 24' \
+            '#error Android API is not 24' \
+            '#endif' | "$ANDROID_CXX" -E -x c++ - >/dev/null
+
+          echo "Android API 24 / AArch64 / NEON target verified: $EXPECTED_MARCH"
+
+      - name: Download Igel 3.9.0 NNUE network
+        shell: bash
+        env:
+          NETWORK_URL: ${{ inputs.network_url }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$NETWORK_URL" =~ ^https:// ]]; then
+            echo "ERROR: network_url must use HTTPS."
+            exit 1
+          fi
+
+          curl -fL --retry 5 --retry-delay 3 --retry-all-errors \
+            --connect-timeout 30 --max-time 900 \
+            --user-agent "Igel-Android-ARM64-Build" \
+            "$NETWORK_URL" \
+            -o "$GITHUB_WORKSPACE/network_file"
+
+          test -s "$GITHUB_WORKSPACE/network_file"
+          ls -lh "$GITHUB_WORKSPACE/network_file"
+          sha256sum "$GITHUB_WORKSPACE/network_file" | tee network.sha256
+          echo "NNUE network downloaded; its checksum will be included with the artifact."
+
+      - name: Configure Android ARM64 ${{ matrix.name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NDK_TOOLCHAIN="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
+          test -f "$NDK_TOOLCHAIN"
+
+          cmake \
+            -S . \
+            -B "${{ matrix.build_dir }}" \
+            -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_TOOLCHAIN" \
+            -DCMAKE_C_COMPILER="$ANDROID_NDK_BIN/aarch64-linux-android24-clang" \
+            -DCMAKE_CXX_COMPILER="$ANDROID_NDK_BIN/aarch64-linux-android24-clang++" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-${ANDROID_API} \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_EXE_LINKER_FLAGS="-pie -Wl,-z,max-page-size=16384" \
+            -DEVALFILE="$GITHUB_WORKSPACE/network_file" \
+            -D_BTYPE=0 \
+            -DSYZYGY_SUPPORT=TRUE \
+            -DUSE_DOTPROD=${{ matrix.dotprod }} \
+            -DCMAKE_C_FLAGS="-march=${{ matrix.march }} -mtune=cortex-a76" \
+            -DCMAKE_CXX_FLAGS="-march=${{ matrix.march }} -mtune=cortex-a76"
+
+      - name: Verify actual NDK compiler commands and flags
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - \
+            "${{ matrix.build_dir }}/compile_commands.json" \
+            "$ANDROID_NDK_BIN" \
+            "${{ matrix.march }}" \
+            "${{ matrix.dotprod }}" <<'PY'
+          import json
+          import os
+          import shlex
+          import shutil
+          import sys
+          from pathlib import Path
+
+          compile_file = Path(sys.argv[1])
+          ndk_bin = Path(sys.argv[2]).resolve()
+          march = sys.argv[3]
+          dotprod = sys.argv[4]
+
+          with compile_file.open(encoding="utf-8") as f:
+              entries = json.load(f)
+
+          cpp_entries = [
+              entry for entry in entries
+              if Path(entry.get("file", "")).suffix.lower()
+              in (".cpp", ".cc", ".cxx", ".c++")
+          ]
+          if not cpp_entries:
+              raise SystemExit("ERROR: no C++ compile commands found")
+
+          forbidden_flags = (
+              "-march=native", "-mavx", "-mbmi2", "-flto", "-DUSE_AVX2"
+          )
+
+          for entry in cpp_entries:
+              source = entry["file"]
+              args = entry.get("arguments") or shlex.split(entry["command"])
+              compiler = args[0]
+              resolved = Path(compiler).resolve() if os.path.isabs(compiler) else Path(shutil.which(compiler) or "").resolve()
+              try:
+                  resolved.relative_to(ndk_bin)
+              except ValueError:
+                  raise SystemExit(f"ERROR: non-NDK compiler for {source}: {resolved}")
+
+              flags = set(args[1:])
+              required = {f"-march={march}", "-mtune=cortex-a76", "-DUSE_NEON=1"}
+              missing = required - flags
+              if missing:
+                  raise SystemExit(f"ERROR: missing {sorted(missing)} for {source}")
+
+              if dotprod == "ON" and "-DUSE_DOTPROD=1" not in flags:
+                  raise SystemExit(f"ERROR: USE_DOTPROD missing for {source}")
+              if dotprod == "OFF" and "-DUSE_DOTPROD=1" in flags:
+                  raise SystemExit(f"ERROR: unexpected USE_DOTPROD in {source}")
+
+              for flag in forbidden_flags:
+                  if any(arg == flag or arg.startswith(flag + "=") for arg in args):
+                      raise SystemExit(f"ERROR: x86/LTO flag {flag} found in {source}")
+
+          print(f"Verified {len(cpp_entries)} C++ compile commands use the NDK toolchain.")
+          print(f"Verified -march={march} and -mtune=cortex-a76.")
+          print("Verified USE_NEON=1 for every C++ translation unit.")
+          print(f"DotProd define setting: {dotprod}")
+          print("Verified no x86 AVX/BMI2/native or LTO flags leaked into Android.")
+          PY
+
+      - name: Build Igel 3.9.0
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cmake --build "${{ matrix.build_dir }}" \
+            --target igel \
+            --parallel 2 \
+            --verbose 2>&1 | tee "${{ matrix.build_dir }}/build.log"
+
+          test -s "${{ matrix.build_dir }}/igel"
+          ls -lh "${{ matrix.build_dir }}/igel"
+
+      - name: Verify Android ARM64 ELF and dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BIN="${{ matrix.build_dir }}/igel"
+          READELF="$ANDROID_NDK_BIN/llvm-readelf"
+          OBJDUMP="$ANDROID_NDK_BIN/llvm-objdump"
+          test -x "$READELF"
+          test -x "$OBJDUMP"
+
+          file "$BIN" | tee "${{ matrix.build_dir }}/binary-info.txt"
+          "$READELF" -h "$BIN" | tee "${{ matrix.build_dir }}/elf-header.txt"
+          "$READELF" -lW "$BIN" | tee "${{ matrix.build_dir }}/elf-program-headers.txt"
+          "$READELF" -d "$BIN" | tee "${{ matrix.build_dir }}/elf-dynamic.txt"
+
+          grep -Eq 'Class:[[:space:]]+ELF64' "${{ matrix.build_dir }}/elf-header.txt"
+          grep -Eq 'Machine:.*AArch64' "${{ matrix.build_dir }}/elf-header.txt"
+          grep -Eq 'Type:[[:space:]]+DYN' "${{ matrix.build_dir }}/elf-header.txt"
+          grep -Fq '/system/bin/linker64' "${{ matrix.build_dir }}/elf-program-headers.txt"
+
+          if grep -Fq 'libc++_shared.so' "${{ matrix.build_dir }}/elf-dynamic.txt"; then
+            echo "ERROR: Igel depends on libc++_shared.so."
+            exit 1
+          fi
+
+          python3 - "${{ matrix.build_dir }}/elf-program-headers.txt" <<'PY'
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          aligns = []
+          for line in path.read_text(encoding="utf-8").splitlines():
+              fields = line.split()
+              if fields and fields[0] == "LOAD":
+                  try:
+                      aligns.append(int(fields[-1], 16))
+                  except ValueError:
+                      raise SystemExit(f"Could not parse PT_LOAD alignment: {line}")
+
+          if not aligns:
+              raise SystemExit("ERROR: no PT_LOAD segments were found")
+          print("PT_LOAD alignments:", ", ".join(hex(x) for x in aligns))
+          if any(value < 0x4000 for value in aligns):
+              raise SystemExit("ERROR: a PT_LOAD segment is aligned below 16 KiB")
+          print("All PT_LOAD segments meet the 16 KiB alignment requirement.")
+          PY
+
+      - name: Verify generated NEON and DotProd instructions
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BIN="${{ matrix.build_dir }}/igel"
+          DISASSEMBLY="${{ matrix.build_dir }}/disassembly.txt"
+          "$ANDROID_NDK_BIN/llvm-objdump" -d "$BIN" > "$DISASSEMBLY"
+
+          if ! grep -Eiq '[[:space:]](add|sub|smax|smin|smull|smlal|sqadd|sqsub|sshll|sxtl)[[:alnum:]]*[[:space:]]+v[0-9]+\.' "$DISASSEMBLY"; then
+            echo "ERROR: no expected AArch64 NEON vector arithmetic was found."
+            exit 1
+          fi
+          echo "AArch64 NEON vector arithmetic confirmed."
+
+          SDOT_COUNT="$(grep -Eic '[[:space:]](sdot|udot)[[:space:]]' "$DISASSEMBLY" || true)"
+          echo "$SDOT_COUNT" > "${{ matrix.build_dir }}/dotprod-instruction-count.txt"
+
+          if [[ "${{ matrix.dotprod }}" == "ON" ]]; then
+            if [[ "$SDOT_COUNT" == "0" ]]; then
+              echo "ERROR: DotProd was enabled but no SDOT/UDOT instruction was emitted."
+              exit 1
+            fi
+            echo "SDOT/UDOT instruction count: $SDOT_COUNT"
+          else
+            if [[ "$SDOT_COUNT" != "0" ]]; then
+              echo "ERROR: SDOT/UDOT appeared in baseline NEON binary."
+              exit 1
+            fi
+            echo "Baseline NEON binary correctly excludes SDOT/UDOT."
+          fi
+
+      - name: Verify UCI version and architecture identity
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BIN="${{ matrix.build_dir }}/igel"
+          strings "$BIN" > "${{ matrix.build_dir }}/binary-strings.txt"
+          grep -Fq '3.9.0' "${{ matrix.build_dir }}/binary-strings.txt"
+          grep -Fq 'ARM64 NEON' "${{ matrix.build_dir }}/binary-strings.txt"
+
+          if [[ "${{ matrix.dotprod }}" == "ON" ]]; then
+            grep -Fq 'DOTPROD' "${{ matrix.build_dir }}/binary-strings.txt"
+          fi
+          echo "Igel 3.9.0 UCI version and architecture identity verified."
+
+      - name: Prepare engine-only artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BIN="${{ matrix.build_dir }}/igel"
+          STAGING="${{ matrix.build_dir }}/artifact"
+          mkdir -p "$STAGING"
+
+          cp "$BIN" "$STAGING/igel"
+          cp network.sha256 "$STAGING/nnue-network.sha256"
+          cp "${{ matrix.build_dir }}/dotprod-instruction-count.txt" "$STAGING/dotprod-instruction-count.txt"
+          (
+            cd "$STAGING"
+            sha256sum igel > SHA256SUMS.txt
+          )
+
+          cat > "$STAGING/build-info.txt" <<EOF
+          Engine: Igel
+          Version: ${IGEL_VERSION}
+          Target: Android
+          ABI: arm64-v8a
+          Android API: ${ANDROID_API}
+          NDK: ${NDK_VERSION} (${NDK_REVISION})
+          Build variant: ${{ matrix.name }}
+          Architecture flags: -march=${{ matrix.march }} -mtune=cortex-a76
+          USE_NEON: enabled
+          USE_DOTPROD: ${{ matrix.dotprod }}
+          SDOT/UDOT count: $(cat "${{ matrix.build_dir }}/dotprod-instruction-count.txt")
+          NNUE: embedded from workflow network_url
+          Source commit: ${GITHUB_SHA}
+          EOF
+
+          ls -lh "$STAGING"
+          {
+            echo "### Igel ${IGEL_VERSION} Android ${{ matrix.name }}"
+            echo "- ABI: arm64-v8a"
+            echo "- Android API: ${ANDROID_API}"
+            echo "- NDK: ${NDK_VERSION}"
+            echo "- NEON verified in final executable"
+            echo "- SDOT/UDOT count: $(cat "${{ matrix.build_dir }}/dotprod-instruction-count.txt")"
+            echo "- ELF PT_LOAD alignment: at least 16 KiB"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Igel 3.9.0 ${{ matrix.name }} engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.build_dir }}/artifact/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 9
+
+      - name: Collect build failure diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          set +e
+          BUILD_DIR="${{ matrix.build_dir }}"
+          DIAG="$RUNNER_TEMP/igel-${{ matrix.name }}-diagnostics"
+          mkdir -p "$DIAG"
+
+          for name in CMakeCache.txt compile_commands.json build.log elf-header.txt elf-program-headers.txt elf-dynamic.txt disassembly.txt binary-info.txt; do
+            if [[ -s "$BUILD_DIR/$name" ]]; then
+              cp "$BUILD_DIR/$name" "$DIAG/"
+            fi
+          done
+
+          find "$BUILD_DIR" -maxdepth 5 -type f \
+            \( -name CMakeError.log -o -name CMakeOutput.log \) \
+            -exec cp --parents {} "$DIAG/" \; 2>/dev/null
+
+          cp network.sha256 "$DIAG/" 2>/dev/null || true
+          cp "$GITHUB_WORKSPACE/.github/workflows/android.yml" "$DIAG/workflow.yml" 2>/dev/null || true
+          {
+            echo "Build variant: ${{ matrix.name }}"
+            echo "Architecture: ${{ matrix.march }}"
+            echo "DotProd: ${{ matrix.dotprod }}"
+            echo "Commit: $GITHUB_SHA"
+            echo "Run: $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT"
+          } > "$DIAG/failure-context.txt"
+
+      - name: Upload build failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: igel-3.9.0-${{ matrix.name }}-failure-diagnostics-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/igel-${{ matrix.name }}-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 7
