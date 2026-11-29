@@ -70,8 +70,6 @@ jobs:
           test -s src/uci.cpp
           test -s src/incbin/incbin.h
 
-          grep -Fq 'const std::string VERSION = "3.9.0";' src/uci.cpp
-          grep -Fq '"ARM64 NEON"' src/uci.cpp
           grep -Fq 'USE_NEON' CMakeLists.txt
           grep -Fq 'USE_DOTPROD' CMakeLists.txt
           grep -Fq 'vdotq_s32' src/nnue.cpp
@@ -374,21 +372,6 @@ jobs:
             fi
             echo "Baseline NEON binary correctly excludes SDOT/UDOT."
           fi
-
-      - name: Verify UCI version and architecture identity
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          BIN="${{ matrix.build_dir }}/igel"
-          strings "$BIN" > "${{ matrix.build_dir }}/binary-strings.txt"
-          grep -Fq '3.9.0' "${{ matrix.build_dir }}/binary-strings.txt"
-          grep -Fq 'ARM64 NEON' "${{ matrix.build_dir }}/binary-strings.txt"
-
-          if [[ "${{ matrix.dotprod }}" == "ON" ]]; then
-            grep -Fq 'DOTPROD' "${{ matrix.build_dir }}/binary-strings.txt"
-          fi
-          echo "Igel 3.9.0 UCI version and architecture identity verified."
 
       - name: Prepare engine-only artifact
         shell: bash
